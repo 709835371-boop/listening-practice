@@ -1251,16 +1251,6 @@ function logSpots(chunks){
   const ks=Object.keys(E.link);
   if(ks.length>300)ks.filter(k=>{const v=E.link[k];return(v.m||0)<2&&!v.o&&!v.h}).forEach(k=>delete E.link[k]);
 }
-function spotList(){
-  const E=store.errs&&store.errs.link||{},act=[],done=[];
-  Object.keys(E).forEach(k=>{
-    const c=pk(k),v=E[k];if(!c||!v||c.id!==L.lesson.id)return;
-    const s=L.lesson.sentences[c.s];if(!s||c.j>=sentWords(s).length)return;
-    c.key=k;c.v=v;c.bad=badOf(v);c.kind=kindOf(c);if(c.kind==="run")return;
-    if((v.k||0)>=2)done.push(c);else if((v.m||0)>=2||v.o||v.h)act.push(c);
-  });
-  return{act:act,done:done};
-}
 function playSpotSentence(c,rate){
   const sentence=L.lesson.sentences[c.s];
   playRange(sentence.start,sentence.end,rate,false,"spot-sentence-"+rate);
@@ -1279,48 +1269,16 @@ function spotPanel(){
   const S=L.spot,c=S&&pk(S.key),v=c&&store.errs.link&&store.errs.link[S.key];if(!v||c.id!==L.lesson.id)return"";
   const bad=badOf(v),K=KIND[kindOf({s:c.s,i:c.i,j:c.j,bad:bad})],lvl=S.lvl||0,n=c.j-c.i+1,card=S.ctx==="card";
   return'<div class="spot"><h4>'+(K.tag?"这一处是"+K.tag+"："+K.n:K.n)+' <span class="muted small">共 '+n+" 个词</span></h4>"+
-    '<p class="small muted">'+K.why+"可在本段连读里回听原句。"+"</p>"+
+    '<p class="small muted">'+K.why+""+"</p>"+
     '<p id="spotCue" class="small muted"></p><div class="acts"><button class="btn-sm" data-a="ksentence" data-r="1" data-tag="spot-sentence-1">原速听整句</button><button class="btn-sm" data-a="ksentence" data-r="0.8" data-tag="spot-sentence-0.8">慢听整句</button><button class="btn-sm" data-a="kplay" data-r="1" data-tag="k1">只听卡点一次</button><button class="btn-sm" data-a="kstop">停止</button>'+
     (lvl===0?'<button class="btn-sm" data-a="khint">给个提示</button>':lvl===1?'<button class="btn-sm" data-a="kshow">看这一处的答案</button><button class="btn-sm" data-a="khide">遮住提示</button>':'<button class="btn-sm" data-a="khide">遮住答案</button>')+
     '<button class="btn-sm" data-a="kclose">收起</button></div>'+
     (lvl>=2?'<p class="ref spot-ans">'+mk(markup(c))+"</p>"+explain(c,bad)+contrastCard(c.s,c.i,c.j)+'<p class="small muted">看着答案听 3 遍，听清它们是怎么粘在一起的；遮住答案再听 3 遍；最后自己模仿原声连着说 3 遍。</p>':lvl===1?'<p class="ref spot-ans mask">'+maskOf(c,bad,true)+"</p>":"")+
     (card?'<div class="acts"><input class="spot-in" id="spotIn" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder="不看答案，把这 '+n+' 个词打出来，按回车复查" value="'+esc(S.val||"")+'"><button class="btn-sm" data-a="kcheck">复查</button></div>'
-      :'<p class="small muted">听出来以后，直接补到上面的听写框里再检查。这一处已经记进下面的“我的连读卡点”，之后要盲听复查。</p>')+
+      :'<p class="small muted">听出来以后，直接补到上面的听写框里再检查。这处错题已记入「错题本」。</p>')+
     (S.msg?'<p class="note'+(S.warn?" warn":"")+'">'+S.msg+"</p>":"")+(S.fb?'<div class="fb">'+S.fb+"</div>":"")+"</div>";
 }
 const spotUnder=test=>L.spot&&L.spot.ctx==="fb"&&pk(L.spot.key)&&test(pk(L.spot.key).s)?spotPanel():"";
-function spotsHtml(){
-  const r=spotList(),act=r.act,done=r.done,td=today();
-  const where=c=>{const k=segOfSent(c.s);return"第 "+(k+1)+" 段第 "+(c.s-L.lesson.segments[k].from+1)+" 句"};
-  let h='<h2 style="font-family:var(--f-display);font-size:19px">我的连读卡点</h2>';
-  if(L.spotNote)h+='<p class="note" style="color:var(--ok)">'+L.spotNote+"</p>";
-  // Older progress stores missed words without phrase coordinates.
-  // Offer verified learner-reported pairs without inventing attempts.
-  for(let si=0;si<L.lesson.sentences.length;si++){
-    for(const r of pairedMistakes(si)){
-      if([...act,...done].some(c=>c.s===si&&c.i<=r.w&&c.j>=r.w))continue;
-      const key=L.lesson.id+"|"+si+":"+r.i+"-"+r.j;
-      h+='<div class="acts"><span>'+where(r)+' · 听混的搭配</span><button class="btn-sm" data-a="kopen" data-manual="1" data-key="'+esc(key)+'" data-b="'+r.w+'">听原句找卡点</button></div>';
-    }
-  }
-  if(!act.length&&!done.length&&h.includes('data-manual="1"'))return h;
-  if(!act.length&&!done.length)return h+'<p class="muted">还没有记录。听写检查后，蓝色圈出来的是连读、吞音、弱读把词粘在一起的地方。同一处两次检查都没写对，或者你点开练过，就会记到这里，并按类型归好类。</p>';
-  if(act.length){
-    const by={};act.forEach(c=>(by[c.kind]=by[c.kind]||[]).push(c));
-    const kinds=Object.keys(by).sort((a,b)=>by[b].length-by[a].length), due=act.filter(c=>c.v.kd!==td).length;
-    h+="<p>这篇课文里你现在有 <b>"+act.length+" 处</b>卡点："+kinds.map(k=>KIND[k].n+" "+by[k].length+" 处").join("，")+"。"+(due?"其中 "+due+" 处今天还没复查。":"今天都复查过了。")+'</p><p class="small muted">每一处都是你自己听写时没写出来的地方。点“练这一处”先听完整原句，播到卡点时看提示；不看答案打对，改天再打对一次，这一处就算过了。</p>';
-    kinds.forEach(k=>{
-      const K=KIND[k],list=by[k].sort((a,b)=>(b.v.m||0)-(a.v.m||0));
-      h+="<div><h3>"+K.n+' <span class="pill">'+list.length+' 处</span></h3><p class="small muted" style="margin-top:4px">'+K.why+"可在本段连读里回听原句。"+"</p><ul>"+
-        list.slice(0,6).map(c=>{
-          const v=c.v,on=!!(L.spot&&L.spot.ctx==="card"&&L.spot.key===c.key);
-          return'<li><span class="mask">'+maskOf(c,c.bad,false)+'</span><span class="muted small">'+where(c)+(v.m?" · 检查时错过 "+v.m+" 次":" · 听混的搭配")+" · "+(v.k?(v.kd===td?"今天听对了，改天再对一次就过":"已听对 1 次，今天再对一次就过"):"还没复查")+'</span><button class="btn-sm" data-a="kopen" data-key="'+esc(c.key)+'">'+(on?"收起":"练这一处")+"</button>"+(on?spotPanel():"")+"</li>";
-        }).join("")+(list.length>6?'<li class="muted small">还有 '+(list.length-6)+" 处，上面的过了以后再出现。</li>":"")+"</ul></div>";
-    });
-  }
-  if(done.length)h+='<details><summary class="small muted">已经听出来的 '+done.length+" 处</summary><ul>"+done.map(c=>'<li><span class="kbd">'+mk(markup(c))+'</span><span class="muted small">'+KIND[c.kind].n+"</span></li>").join("")+"</ul></details>";
-  return h;
-}
 function runSpotCheck(){
   const S=L.spot,c=S&&pk(S.key),v=c&&store.errs.link&&store.errs.link[S.key],inp=$("#spotIn");if(!v||!inp)return;
   const typed=toks(inp.value);if(!typed.length)return;
@@ -1459,7 +1417,17 @@ function reciteHtml(){
     '<div class="acts"><button class="btn" data-a="rdone"'+(fast?"":" disabled")+">"+(rc.ok?"这一段已经背下来了":"这一段背下来了")+"</button>"+refBtn(rk)+"</div>"+
     '<p class="note" id="lsReciteNote">想检查发音和速度：背的时候同时用电脑自带的“录音机”录下来，然后回到和 Claude 的对话里说“录好了”。</p>'+refBlock(rk,segText(seg));
 }
+function closeSentencePractice(){
+  const box=$("#articleLinks");
+  if(box.closest(".srow")){
+    cancelDrill();
+    box.hidden=true;
+    box.innerHTML="";
+    $("#modeLesson").after(box);
+  }
+}
 function renderLesson(){
+  closeSentencePractice();
   const les=L.lesson;if(!les)return;
   const seg=curSeg(), p=segProg();
   $("#lsHead").innerHTML='<p class="eyebrow">'+esc(les.source)+"</p><h2>"+esc(les.title)+'</h2><p class="muted small">全文 '+les.words+" 词，原声 "+fmtT(les.duration)+"，拆成 "+les.segments.length+' 小段。一段一段来，每段走完五关。</p><div class="segs">'+
@@ -1477,16 +1445,16 @@ function renderLsSide(){
   const E=store.errs||{}, box=$("#lsErrs");box.hidden=false;
   const top=(m,min,n)=>Object.entries(m&&typeof m==="object"?m:{}).filter(x=>x[1]>=min).sort((a,b)=>b[1]-a[1]).slice(0,n);
   const subs=top(E.sub,1,6), miss=top(E.miss,2,10), slow=top(E.sent,1,5), spell=top(E.spell,2,5);
-  let h=spotsHtml()+'<h2 style="font-family:var(--f-display);font-size:19px;margin-top:6px">错题本</h2>';
+  let h='<details><summary>查看听写记录</summary>';
   if(!subs.length&&!miss.length&&!slow.length&&!spell.length)h+='<p class="muted">还没有记录。每次点“检查”，这里会自动记下你听成别的词的地方、反复漏掉的词和跟不上的句子。</p>';
   else{
     if(subs.length)h+="<div><h3>听成了别的词</h3><ul>"+subs.map(x=>{const a=x[0].split(">");return'<li><span class="kbd">'+esc(a[0])+'</span><span class="muted">听成了</span><span class="kbd">'+esc(a[1])+'</span><span class="pill">'+x[1]+" 次</span></li>"}).join("")+"</ul></div>";
-    if(miss.length)h+="<div><h3>反复漏掉的词</h3><ul><li>"+miss.map(x=>'<span class="kbd">'+esc(x[0])+'</span><span class="pill">'+x[1]+" 次</span>").join("")+"</li></ul>"+(miss.filter(x=>FUNC.has(x[0])).length>=2?'<p class="small muted" style="margin-top:6px">其中 to、of、the 这类小词在句子里读得又轻又快，最容易漏。点「本段连读」可以直接练它们在原句里的声音。</p>':"")+"</div>";
+    if(miss.length)h+="<div><h3>反复漏掉的词</h3><ul><li>"+miss.map(x=>'<span class="kbd">'+esc(x[0])+'</span><span class="pill">'+x[1]+" 次</span>").join("")+"</li></ul>"+(miss.filter(x=>FUNC.has(x[0])).length>=2?'<p class="small muted" style="margin-top:6px">其中 to、of、the 这类小词在句子里读得又轻又快，最容易漏。点句子里的「练这句连读」可以回听。</p>':"")+"</div>";
     if(slow.length)h+="<div><h3>后半句跟不上</h3><ul>"+slow.map(x=>{const a=x[0].split(":"), i=+a[1], k=a[0]===L.lesson.id?segOfSent(i):-1;return"<li>"+(k>=0?"第 "+(k+1)+" 段第 "+(i-L.lesson.segments[k].from+1)+" 句":"其他课文里的句子")+'<span class="pill">'+x[1]+" 次</span>"+(k>=0?'<button class="btn-sm" data-a="efix" data-s="'+i+'">慢速循环练这句</button>':"")+"</li>"}).join("")+"</ul></div>";
     if(spell.length)h+="<div><h3>听对了但拼错的词</h3><ul><li>"+spell.map(x=>{const a=x[0].split(">");return'<span class="kbd">'+esc(a[0])+'</span><span class="muted small">写成了 '+esc(a[1])+"</span>"}).join("")+"</li></ul></div>";
-    h+=sampleFn?'<button class="btn" data-a="egen" style="align-self:flex-start">根据这些错误生成一组加练</button>':'<p class="small muted">本段连读会优先选你反复漏听的词。</p>';
+
   }
-  box.innerHTML=h;
+  box.innerHTML=h+"</details>";
   const cb=$("#lsCheckin"), c=store.checkins[today()], n=lsGet("sx3-today-"+today(),0);cb.hidden=false;
   if(c){cb.className="card checkin is-done";cb.innerHTML='<div class="stamp">已打卡</div><div><h3>今天已打卡</h3><p>已经连续打卡 '+streak()+" 天。</p></div>"}
   else{cb.className="card checkin";cb.innerHTML='<div class="ck-row"><div><h3>今日打卡</h3><p class="muted small">'+(n?"今天已经过了 "+n+" 关，可以打卡了。":"今天过任意一关就能打卡。")+'</p></div><button class="btn primary" data-a="lcheckin"'+(n?"":" disabled")+">"+(n?"完成今日打卡":"先过一关")+"</button></div>"}
@@ -1595,7 +1563,9 @@ function renderLinks(){
   if(!L.lesson){box.textContent="正在载入课文…";return}
   const seg=curSeg();linkSentence=currentLinkSentence(linkSentence);
   const clips=articleClips(linkSentence),clip=clips[linkChoice];
-  box.innerHTML=wordDrillHtml()+'<h2>第 '+(L.seg+1)+' 段 · 原句连读</h2><div class="acts">'+segSents(seg).map((_,n)=>'<button class="btn-sm" data-line="'+(seg.from+n)+'" aria-pressed="'+(seg.from+n===linkSentence)+'">第 '+(n+1)+' 句</button>').join("")+'</div><h3>第 '+(linkSentence-seg.from+1)+' 句</h3><div class="acts"><button class="btn" data-link="whole">听整句原声</button>'+(clip?'<button class="btn primary" data-link="clip">循环听这一处</button><button class="btn-sm" data-link="stop">停止</button>':'')+'</div>'+(clip?'<p>第 '+(linkChoice+1)+' / '+clips.length+' 处</p><div class="acts"><button class="btn-sm" data-link="reveal">'+(revealLink?'遮住这几个词':'只看这几个词')+'</button>'+(clips.length>1?'<button class="btn-sm" data-link="next">换下一处</button>':'')+'</div>'+(revealLink?'<p class="ref">'+markup(clip)+'</p>'+explain(clip,Array.from({length:clip.j-clip.i+1},(_,n)=>clip.i+n)):''):'<p>这句没有定位到可单独练习的连接处，可以先听整句。</p>')+contrastCard(linkSentence)+'<button class="btn" data-link="back">回到听写</button>';
+  const openMore=box.querySelector(".more-contexts")?.open;
+  const drills=wordDrillHtml();
+  box.innerHTML='<div class="acts"><button class="btn" data-link="whole">听整句原声</button>'+(clip?'<button class="btn primary" data-link="clip">循环听这一处</button><button class="btn-sm" data-link="stop">停止</button>':'')+'</div>'+(clip?'<p>第 '+(linkChoice+1)+' / '+clips.length+' 处</p><div class="acts"><button class="btn-sm" data-link="reveal">'+(revealLink?'遮住这几个词':'只看这几个词')+'</button>'+(clips.length>1?'<button class="btn-sm" data-link="next">换下一处</button>':'')+'</div>'+(revealLink?'<p class="ref">'+markup(clip)+'</p>'+explain(clip,Array.from({length:clip.j-clip.i+1},(_,n)=>clip.i+n)):''):'<p>这句没有定位到可单独练习的连接处，可以先听整句。</p>')+contrastCard(linkSentence) + (drills?'<details class="more-contexts" '+(openMore?'open':'')+'><summary>加练：听小词在其他原句里的搭配</summary>'+drills+'</details>':'')+'<button class="btn" data-link="back">收起，继续默写</button>';
 }
 $("#articleLinks").addEventListener("click",e=>{
   const b=e.target.closest("button");if(!b||!L.lesson)return;
@@ -1613,7 +1583,7 @@ $("#articleLinks").addEventListener("click",e=>{
   }
   if(b.dataset.line!==undefined){stopAudio();linkSentence=Number(b.dataset.line);linkChoice=0;revealLink=false;renderLinks();return}
   const act=b.dataset.link, clips=articleClips(linkSentence),s=L.lesson.sentences[linkSentence];
-  if(act==="back"){setMode("lesson");const row=document.querySelector('.srow[data-s="'+linkSentence+'"]');if(row){row.scrollIntoView({block:"center"});row.querySelector(".sent-in")?.focus({preventScroll:true})}return}
+  if(act==="back"){closeSentencePractice();const row=document.querySelector('.srow[data-s="'+linkSentence+'"]');if(row){row.scrollIntoView({block:"center"});row.querySelector(".sent-in")?.focus({preventScroll:true})}return}
   if(act==="stop")stopAudio();
   if(act==="whole")playRange(s.start,s.end,1,false,"original");
   if(act==="clip"){playSpot(clips[linkChoice],1,true,"original-link",550)}
@@ -1727,11 +1697,12 @@ function scoresPage(){
   el.innerHTML=h;
 }
 
-function setMode(m,requested){
+function setMode(m){
+  closeSentencePractice();
   drillRun++;drillIndex=0;drillShown=false;
-  if(!["lesson","base","book","scores"].includes(m))m="lesson";
+  if(!["lesson","book","scores"].includes(m))m="lesson";
   $("#reviewBook").hidden=m!=="book";$("#reviewScores").hidden=m!=="scores";if(m==="book")bookPage();if(m==="scores")scoresPage();
-  lsSet("sx3-mode",m);$("#modeLesson").hidden=m!=="lesson";$("#modeBase").hidden=true;$("#articleLinks").hidden=m!=="base"; if(m==="base"){linkSentence=L.lesson?currentLinkSentence(requested):null;revealLink=false;linkChoice=0;renderLinks()}
+  lsSet("sx3-mode",m);$("#modeLesson").hidden=m!=="lesson";$("#modeBase").hidden=true;$("#articleLinks").hidden=true;
   document.querySelectorAll(".mode").forEach(b=>b.classList.toggle("on",b.dataset.mode===m));
   stopAll();stopAudio();
 }
@@ -1741,8 +1712,19 @@ $("#modeLesson").addEventListener("click",e=>{
   if(b.dataset.seg!=null){stopAudio();L.spot=null;L.seg=+b.dataset.seg;L.stage=firstOpenStage();renderLesson();return}
   if(b.dataset.stage){stopAudio();L.spot=null;L.stage=+b.dataset.stage;renderLesson();return}
   const a=b.dataset.a, seg=curSeg(), p=segProg(), row=b.closest(".srow"), si=row?+row.dataset.s:-1, s=si>=0?L.lesson.sentences[si]:null;
-  if(a==="lineLink"){setMode("base",si);return}
-  if(a==="spot"||a==="kopen"){
+  if(a==="lineLink"){
+    const box=$("#articleLinks"),already=row.contains(box)&&!box.hidden;
+    closeSentencePractice();stopAudio();
+    if(!already){
+      linkSentence=si;linkChoice=0;drillIndex=0;drillShown=false;revealLink=false;
+      if(L.spot){L.spot=null;renderLesson()}
+      document.querySelector('.srow[data-s="'+si+'"] .main').append(box);box.hidden=false;renderLinks();
+      playRange(s.start,s.end,1,false,"original");
+    }
+    return;
+  }
+  if(a==="spot"){
+    closeSentencePractice();
     /* open one linking spot: loop just that stretch of the recording */
     const key=b.dataset.key, ctx=a==="spot"?"fb":"card", c=pk(key), E=store.errs;if(!c)return;
     if(!E.link||typeof E.link!=="object")E.link={};
@@ -1795,9 +1777,6 @@ $("#modeLesson").addEventListener("click",e=>{
     L.seg=k;L.stage=unlocked(segProg(k),2,L.lesson.segments[k])?2:1;renderLesson();
     playRange(t.start-0.12,t.end+0.35,0.75,true,"w"+i);
     $("#lsStageCard").scrollIntoView({block:"start"});
-  }
-  else if(a==="egen"){
-    setMode("base");
   }
   else if(a==="lcheckin"&&!store.checkins[today()]&&lsGet("sx3-today-"+today(),0)>0){
     store.checkins[today()]={x:"L:"+L.lesson.id,at:Date.now()};save();render();
