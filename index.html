@@ -230,6 +230,10 @@ textarea,.sent-in{width:100%;background:var(--surface-2);border:1px solid var(--
 .shadow-result{flex:0 0 100%;font-size:.85rem;line-height:1.5}
 .shadow-result .shadow-actions{margin-top:4px}
 .shadow-result p{margin:2px 0}
+.shadow-feedback{margin:8px 0;padding:8px 10px;border-left:3px solid var(--accent);background:var(--surface)}
+.shadow-settings{margin:10px 0}
+.shadow-settings label{display:block;margin:6px 0}
+.shadow-settings input{display:block;width:min(100%,320px);margin-top:2px;padding:7px 8px;font:inherit;font-size:16px}
 .score{font-weight:700;font-variant-numeric:tabular-nums}
 .btn-sm.ok{background:var(--ok-soft);border-color:transparent;color:var(--ok)}
 .btn.playing{background:var(--surface);border-color:var(--accent);color:var(--accent)}
@@ -1358,7 +1362,141 @@ function logErrors(ref,ops,sidx,scope){
 /* audio */
 const SHADOW_RATE=0.75;
 const shadowTakes=new Map();
-let shadowMic=null, shadowPlayback=null;
+let shadowMic=null, shadowPlayback=null, shadowSpeech=null;
+const SHADOW_PCM_RATE=16000;
+function shadowAssessmentSettings(){
+  return '<details class="shadow-settings" id="shadowSpeechSettings"><summary>发音评估设置'+
+    (shadowSpeech?' · 已填写':'')+'</summary>'+
+    '<p class="hint">只有点「评估发音」时，才会把这一句的录音和原文发送给微软。密钥只在当前页面使用。</p>'+
+    '<form id="shadowSpeechForm" autocomplete="off">'+
+    '<label>微软语音资源区域<input name="region" placeholder="例如 southeastasia" required maxlength="48" inputmode="url" autocapitalize="off" spellcheck="false"></label>'+
+    '<label>微软语音资源密钥<input type="password" id="shadowSpeechKey" required maxlength="256" autocomplete="off"></label>'+
+    '<button class="btn-sm" type="submit">使用这组设置</button>'+
+    '<p role="status" id="shadowSpeechStatus"></p></form></details>';
+}
+function prepareShadowAssessment(){
+  const settings=$("#shadowSpeechSettings");
+  if(!settings)return;
+  settings.open=true;
+  $("#shadowSpeechStatus").textContent="先填写微软语音资源的区域和密钥，再点「评估发音」。";
+  settings.querySelector('input[name="region"]').focus();
+}
+function encodeShadowWav(samples){
+  const wav=new ArrayBuffer(44+samples.length*2), view=new DataView(wav);
+  const write=(offset,value)=>{for(let n=0;n<value.length;n++)view.setUint8(offset+n,value.charCodeAt(n))};
+  write(0,"RIFF");view.setUint32(4,wav.byteLength-8,true);write(8,"WAVE");
+  write(12,"fmt ");view.setUint32(16,16,true);
+  view.setUint16(20,1,true);view.setUint16(22,1,true);
+  view.setUint32(24,SHADOW_PCM_RATE,true);view.setUint32(28,SHADOW_PCM_RATE*2,true);
+  view.setUint16(32,2,true);view.setUint16(34,16,true);
+  write(36,"data");view.setUint32(40,samples.length*2,true);
+  for(let n=0;n<samples.length;n++){
+    const sample=Math.max(-1,Math.min(1,samples[n]));
+    view.setInt16(44+n*2,Math.round(sample*(sample<0?32768:32767)),true);
+  }
+  return wav;
+}
+function shadowAssessmentFocus(result,sentence,pcm){
+  const assessed=result.NBest?.[0]?.Words;
+  if(!Array.isArray(assessed)||!assessed.length)throw Error("微软没有返回逐词结果，可以重新录一句再试。");
+  const words=sentWords(sentence), times=sentence.w;
+  const focus=[];
+  let next=0;
+  for(const word of assessed){
+    const grade=word.PronunciationAssessment||word, kind=grade.ErrorType;
+    if(kind==="Insertion")continue;
+    const token=normW(String(word.Word||""));
+    const j=words.findIndex((w,n)=>n>=next&&w.t===token);
+    if(j<0)continue;
+    next=j+1;
+    const phones=(word.Phonemes||[]).map(p=>({
+      text:String(p.Phoneme||""),
+      score:p.PronunciationAssessment?.AccuracyScore??p.AccuracyScore
+    })).filter(p=>p.text&&Number.isFinite(p.score)&&p.score<60);
+    phones.sort((a,b)=>a.score-b.score);
+    const phone=phones[0], error=grade.AccuracyScore;
+    const breaks=(grade.Feedback||word.Feedback)?.Prosody?.Break?.ErrorTypes;
+    const unexpected=Array.isArray(breaks)&&breaks.includes("UnexpectedBreak");
+    const missing=Array.isArray(breaks)&&breaks.includes("MissingBreak");
+    const issue=kind==="Omission"?{label:"可能漏读了这个词。",priority:0}:
+      phone?{label:"重点练 /"+phone.text+"/ 这个音。",priority:10+phone.score}:
+      kind==="Mispronunciation"||Number.isFinite(error)&&error<60?{label:"这个词的发音可能有偏差。",priority:80}:
+      unexpected?{label:"这里可能多停了一下，听原声怎么接下去。",priority:90}:
+      missing?{label:"这里可能少了一个停顿，听原声怎么断开。",priority:91}:null;
+    if(issue)focus.push({...issue,j,word:String(word.Word),offset:Number(word.Offset),duration:Number(word.Duration),omitted:kind==="Omission"});
+  }
+  if(next===0)throw Error("这次没能把录音和原文对齐，请再读一次。");
+  focus.sort((a,b)=>a.priority-b.priority);
+  const best=focus[0];
+  if(!best)return null;
+  const practicePause=best.priority>=90;
+  const last=practicePause?Math.min(best.j+1,words.length-1):best.j;
+  const aligned=times?.length===words.length*2;
+  const begin=aligned?Math.max(sentence.start,times[best.j*2]-0.1):sentence.start;
+  const end=aligned?Math.min(sentence.end,(times[(last+1)*2]??sentence.end)):sentence.end;
+  const from=Math.max(0,Math.floor((best.offset/1e7-0.13)*SHADOW_PCM_RATE));
+  const to=Math.min(pcm.length,Math.ceil(((best.offset+best.duration)/1e7+(practicePause?0.40:0.18))*SHADOW_PCM_RATE));
+  const recording=!best.omitted&&best.duration>0&&to>from
+    ?new Blob([encodeShadowWav(pcm.subarray(from,to))],{type:"audio/wav"}):null;
+  return {...best,begin,end,recording};
+}
+function shadowAssessmentHtml(i,take){
+  if(take.assessing)return '<p role="status">正在评估这一句…</p>';
+  if(take.assessmentError)return '<p role="status">'+esc(take.assessmentError)+'</p>';
+  if(!take.assessed)return "";
+  const issue=take.assessment;
+  if(!issue)return '<p role="status">这次没定位到明显卡点，可以对照整句的轻重和节奏。</p>';
+  return '<div class="shadow-feedback"><p role="status">先练 <strong lang="en">'+esc(issue.word)+'</strong>。'+esc(issue.label)+'</p>'+
+    '<div class="shadow-actions"><button class="btn-sm" data-a="shfocusref" data-sentence="'+i+'" data-tag="shfocus'+i+'">听这处原声</button>'+
+    (issue.recording?'<button class="btn-sm" data-a="shfocusmine" data-sentence="'+i+'">'+(shadowPlayback?.i===i&&shadowPlayback.snippet?"停止回听":"听我读这处")+'</button>':'')+
+    '</div></div>';
+}
+async function assessShadow(i){
+  const take=shadowTakes.get(i);
+  if(!take?.blob||take.assessing)return;
+  if(!shadowSpeech){prepareShadowAssessment();return}
+  const {region,key}=shadowSpeech, sentence=L.lesson.sentences[i];
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),25000);
+  take.assessing=true;take.assessmentError="";
+  updateShadowTake(i);
+  try{
+    const DecodingContext=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+    if(!DecodingContext)throw Error("这个浏览器暂时无法处理录音，试试新版 Safari 或 Chrome。");
+    let buffer;
+    try{
+      const decoder=new DecodingContext(1,1,SHADOW_PCM_RATE);
+      buffer=await decoder.decodeAudioData(await take.blob.arrayBuffer());
+    }catch{throw Error("这段录音暂时无法评估，请再录一次。")}
+    const pcm=buffer.getChannelData(0);
+    if(shadowTakes.get(i)?.blob!==take.blob)return;
+    const config={ReferenceText:sentence.text,GradingSystem:"HundredMark",Granularity:"Phoneme",
+      Dimension:"Comprehensive",EnableMiscue:true,EnableProsodyAssessment:"True"};
+    const header=btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(config))));
+    const endpoint="https://"+region+".stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=en-US&format=detailed";
+    let response;
+    try{
+      response=await fetch(endpoint,{method:"POST",credentials:"omit",redirect:"error",signal:controller.signal,headers:{
+        "Content-Type":"audio/wav; codecs=audio/pcm; samplerate=16000",
+        "Ocp-Apim-Subscription-Key":key,
+        "Pronunciation-Assessment":header
+      },body:encodeShadowWav(pcm)});
+    }catch{throw Error("暂时连不上微软语音服务，请检查网络和资源区域后再试。")}
+    if(response.status===401||response.status===403)throw Error("微软未接受这组设置，请核对语音资源的区域和密钥。");
+    if(response.status===429)throw Error("微软语音服务暂时限流，请稍后再试。");
+    if(!response.ok)throw Error("微软语音评估暂时不可用，请稍后再试。");
+    const result=await response.json();
+    if(result.RecognitionStatus!=="Success")throw Error("这次没听到清楚的整句，靠近麦克风再读一次。");
+    take.assessment=shadowAssessmentFocus(result,sentence,pcm);
+    take.assessed=true;
+  }catch(error){
+    take.assessmentError=error.message;
+  }finally{
+    clearTimeout(timeout);
+    take.assessing=false;
+    if(shadowTakes.get(i)===take)updateShadowTake(i);
+  }
+}
 function shadowTakeHtml(i){
   const busy=shadowMic?.i===i?shadowMic.phase:"", take=shadowTakes.get(i);
   const active=busy==="recording", label=active?"说完了":busy==="request"?"正在打开麦克风…":busy?"正在保存…":take?.url?"再录一次":"录一句";
@@ -1374,7 +1512,9 @@ function shadowTakeHtml(i){
     (Math.abs(diff)<0.15?"，用时接近。":"，"+(diff>0?"慢":"快")+"约 "+Math.abs(diff).toFixed(1)+" 秒。");
   return html+'<p role="status">'+delta+'</p><div class="shadow-actions">'+
     '<button class="btn-sm" data-a="shreference" data-tag="shref'+i+'" data-sentence="'+i+'">听一遍原声</button>'+
-    '<button class="btn-sm" data-a="shlisten" data-sentence="'+i+'">'+(shadowPlayback?.i===i?"停止回听":"听我的录音")+'</button></div>';
+    '<button class="btn-sm" data-a="shlisten" data-sentence="'+i+'">'+(shadowPlayback?.i===i&&!shadowPlayback.snippet?"停止回听":"听我的录音")+'</button>'+
+    '<button class="btn-sm" data-a="shassess" data-sentence="'+i+'"'+(take.assessing||take.assessed?' disabled':'')+'>评估发音</button></div>'+
+    shadowAssessmentHtml(i,take);
 }
 function updateShadowTake(i,focus){
   const row=document.querySelector('#lsBody [data-shadow-result="'+i+'"]');
@@ -1384,8 +1524,10 @@ function updateShadowTake(i,focus){
 }
 function stopShadowPlayback(){
   if(!shadowPlayback)return;
-  const {audio,i}=shadowPlayback;
-  shadowPlayback=null;audio.pause();updateShadowTake(i);
+  const {audio,i,tempUrl}=shadowPlayback;
+  shadowPlayback=null;audio.pause();
+  if(tempUrl)URL.revokeObjectURL(tempUrl);
+  updateShadowTake(i);
 }
 function releaseShadowMic(take){
   clearInterval(take.sample);
@@ -1405,7 +1547,8 @@ function stopShadowPractice(){
   stopShadowPlayback();
 }
 function shadowTakeError(i,message){
-  shadowTakes.set(i,{...shadowTakes.get(i),error:message});
+  const take=shadowTakes.get(i)||{};
+  take.error=message;shadowTakes.set(i,take);
   updateShadowTake(i,true);
 }
 async function recordShadow(i){
@@ -1441,7 +1584,7 @@ async function recordShadow(i){
       if(old?.url)URL.revokeObjectURL(old.url);
       const sentence=L.lesson.sentences[i], blob=new Blob(chunks,{type:recorder.mimeType||chunks[0].type});
       const sec=take.first===null||take.last-take.first<0.18?null:take.last-take.first;
-      shadowTakes.set(i,{url:URL.createObjectURL(blob),sec,ref:(sentence.end-sentence.start)/SHADOW_RATE});
+      shadowTakes.set(i,{blob,url:URL.createObjectURL(blob),sec,ref:(sentence.end-sentence.start)/SHADOW_RATE});
       updateShadowTake(i,true);
     });
     recorder.addEventListener("error",()=>{
@@ -1487,12 +1630,13 @@ function finishShadowTake(take){
   take.recorder.stop();
   updateShadowTake(take.i);
 }
-function listenShadow(i){
-  const same=shadowPlayback?.i===i;
-  const take=shadowTakes.get(i);
+function listenShadow(i,snippet=false){
+  const same=shadowPlayback?.i===i&&shadowPlayback.snippet===snippet;
+  const take=shadowTakes.get(i), clip=snippet?take?.assessment?.recording:null;
   stopAudio();
-  if(same||!take?.url)return;
-  const audio=new Audio(take.url), playback={audio,i};
+  if(same||!take?.url||snippet&&!clip)return;
+  const tempUrl=clip?URL.createObjectURL(clip):null;
+  const audio=new Audio(tempUrl||take.url), playback={audio,i,tempUrl,snippet};
   shadowPlayback=playback;
   audio.addEventListener("ended",()=>{if(shadowPlayback===playback)stopShadowPlayback()},{once:true});
   audio.play().catch(()=>{
@@ -1585,7 +1729,7 @@ function shadowText(s){
 function shadowHtml(){
   const sh=segProg().shadow||{}, rk="shadow"+L.seg, seg=curSeg();
   const ref=L.ref.has(rk)
-    ? '<p class="hint shadow-ref">粗体读重一点，‿ 两词连着说，点线词读轻快些。</p><p class="hint shadow-ref">先慢速循环听，再录一句，对照原声和自己的用时、停顿。用时是估算，只用来练节奏。录音仅在当前页面回听。</p>'+
+    ? '<p class="hint shadow-ref">粗体读重一点，‿ 两词连着说，点线词读轻快些。</p><p class="hint shadow-ref">先慢速循环听，再录一句，对照原声和自己的用时、停顿。用时是估算，只用来练节奏。录音可在当前页面回听。</p>'+shadowAssessmentSettings()+
       '<div class="ref shadow-ref">'+segSents(seg).map((s,n)=>{
         const i=seg.from+n;
         return '<div class="shadow-line"><p class="shadow-speaker" lang="en">'+shadowText(s)+'</p>'+
@@ -1955,6 +2099,12 @@ $("#modeLesson").addEventListener("click",e=>{
   }
   else if(a==="shrecord")void recordShadow(+b.dataset.sentence);
   else if(a==="shlisten")listenShadow(+b.dataset.sentence);
+  else if(a==="shassess")void assessShadow(+b.dataset.sentence);
+  else if(a==="shfocusmine")listenShadow(+b.dataset.sentence,true);
+  else if(a==="shfocusref"){
+    const issue=shadowTakes.get(+b.dataset.sentence)?.assessment;
+    if(issue)playRange(issue.begin,issue.end,SHADOW_RATE,false,b.dataset.tag);
+  }
   else if(a==="shreference"){
     const sentence=L.lesson.sentences[+b.dataset.sentence];
     playRange(sentence.start,sentence.end,SHADOW_RATE,false,b.dataset.tag);
@@ -1982,6 +2132,21 @@ $("#modeLesson").addEventListener("click",e=>{
   else if(a==="lcheckin"&&!store.checkins[today()]&&lsGet("sx3-today-"+today(),0)>0){
     store.checkins[today()]={x:"L:"+L.lesson.id,at:Date.now()};save();render();
   }
+});
+$("#modeLesson").addEventListener("submit",e=>{
+  if(e.target.id!=="shadowSpeechForm")return;
+  e.preventDefault();
+  const form=e.target, fields=new FormData(form);
+  const region=String(fields.get("region")||"").trim().toLowerCase();
+  const key=form.querySelector("#shadowSpeechKey").value.trim();
+  if(!/^[a-z][a-z0-9]{1,47}$/.test(region)||!/^[!-~]{16,256}$/.test(key)){
+    $("#shadowSpeechStatus").textContent="请填写有效的语音资源区域和密钥。";
+    return;
+  }
+  shadowSpeech={region,key};
+  form.reset();
+  $("#shadowSpeechSettings summary").textContent="发音评估设置 · 已填写";
+  $("#shadowSpeechStatus").textContent="设置已填写。现在可以点「评估发音」。";
 });
 $("#modeLesson").addEventListener("input",e=>{
   const t=e.target;if(!L.lesson)return;
