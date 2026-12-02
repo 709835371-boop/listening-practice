@@ -219,6 +219,13 @@ textarea,.sent-in{width:100%;background:var(--surface-2);border:1px solid var(--
 .srow .main{display:flex;flex-direction:column;gap:8px;min-width:0}
 .srow.pass .num{color:var(--ok)}
 .ref{font-family:var(--f-display);font-size:18px;line-height:1.55;background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.shadow-ref{margin:8px 0;line-height:1.8}
+.shadow-line{display:flex;gap:4px 12px;flex-wrap:wrap;align-items:baseline}
+.shadow-line+.shadow-line{border-top:1px solid var(--line);padding-top:6px;margin-top:6px}
+.shadow-speaker{margin:0;flex:1 1 220px;min-width:0}
+.shadow-join{color:var(--ink);padding:0 2px}
+.shadow-space{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.shadow-weak{text-decoration:underline dotted;text-underline-offset:4px}
 .score{font-weight:700;font-variant-numeric:tabular-nums}
 .btn-sm.ok{background:var(--ok-soft);border-color:transparent;color:var(--ok)}
 .btn.playing{background:var(--surface);border-color:var(--accent);color:var(--accent)}
@@ -1349,6 +1356,11 @@ function playUI(){
   updateSpotCue();
   const tag=L.range?L.range.tag:null;
   document.querySelectorAll("#modeLesson [data-tag]").forEach(b=>b.classList.toggle("playing",b.dataset.tag===tag));
+  document.querySelectorAll('#modeLesson [data-a="shloop"]').forEach(b=>{
+    const playing=b.dataset.tag===tag;
+    b.textContent=playing?"停止循环":"慢速循环";
+    b.setAttribute("aria-label",(playing?"停止循环第 ":"慢速循环第 ")+b.dataset.number+" 句");
+  });
   const sp=$('#modeLesson [data-a="segplay"]');if(sp)sp.textContent=tag==="seg"?"停止":"播放这一段";
 }
 function tick(){
@@ -1402,11 +1414,34 @@ function sentsHtml(){
         '<div class="fb">'+(L.fb["s"+i]||"")+"</div>"+spotUnder(x=>x===i)+(st.ok||st.tries>=3?refBlock(rk,s.text):"")+"</div></div>";
     }).join("");
 }
+function shadowText(s){
+  const cues=s.shadowCues||{}, {stress=[],link=[],weak=[]}=cues;
+  let wordIndex=0;
+  return s.text.split(/([a-z0-9]+(?:['’][a-z0-9]+)*)/gi).map((part,i)=>{
+    if(i%2===0){
+      return /^\s+$/.test(part)&&link.includes(wordIndex-1)
+        ? '<span class="shadow-join" aria-hidden="true">‿</span><span class="shadow-space"> </span>'
+        : esc(part);
+    }
+    const n=wordIndex++, word=esc(part);
+    if(stress.includes(n))return "<strong>"+word+"</strong>";
+    if(weak.includes(n))return '<span class="shadow-weak">'+word+"</span>";
+    return word;
+  }).join("");
+}
 function shadowHtml(){
-  const sh=segProg().shadow||{}, rk="seg"+L.seg;
+  const sh=segProg().shadow||{}, rk="shadow"+L.seg, seg=curSeg();
+  const ref=L.ref.has(rk)
+    ? '<p class="hint shadow-ref">粗体读重一点，‿ 两词连着说，点线词读轻快些。标记供练习，节奏跟原声。</p>'+
+      '<div class="ref shadow-ref">'+segSents(seg).map((s,n)=>{
+        const i=seg.from+n;
+        return '<div class="shadow-line"><p class="shadow-speaker" lang="en">'+shadowText(s)+'</p>'+
+          '<button class="btn-sm" data-a="shloop" data-sentence="'+i+'" data-number="'+(n+1)+'" data-tag="shloop'+i+'">慢速循环</button></div>';
+      }).join("")+"</div>"
+    : "";
   return'<p class="hint">原声一边播，你一边跟着说，尽量贴住它的节奏和停顿。从慢到快，三个速度都跟上才算过关。</p>'+
     [["r75",0.75,"0.75 倍"],["r90",0.9,"0.9 倍"],["r100",1,"原速"]].map(x=>'<div class="acts"><button class="btn" data-a="shplay" data-r="'+x[1]+'" data-tag="sh'+x[0]+'">'+x[2]+'播放并跟读</button><button class="btn-sm'+(sh[x[0]]?" ok":"")+'" data-a="shok" data-k="'+x[0]+'">'+(sh[x[0]]?"已跟上":"这个速度我跟上了")+"</button></div>").join("")+
-    '<div class="acts">'+refBtn(rk)+"</div>"+refBlock(rk,segText(curSeg()));
+    '<div class="acts">'+refBtn(rk)+"</div>"+ref;
 }
 function reciteHtml(){
   const seg=curSeg(), rc=segProg().recite||{}, d=seg.end-seg.start, rk="seg"+L.seg, short=rc.sec&&rc.sec/d<0.7, fast=rc.sec&&!short&&rc.sec/d<=SAME_SPEED;
@@ -1753,11 +1788,18 @@ $("#modeLesson").addEventListener("click",e=>{
   else if(a==="check")runWholeCheck(L.stage);
   else if(a==="showref"){
     const key=b.dataset.key;
-    if(L.ref.has(key))L.ref.delete(key);
+    if(L.ref.has(key)){
+      L.ref.delete(key);
+      if(L.stage===4&&L.range?.tag.startsWith("shloop"))stopAudio();
+    }
     else{L.ref.add(key);if(si>=0){if(!p.sent)p.sent={};if(!p.sent[si])p.sent[si]={tries:0,best:0};if(!p.sent[si].ok)p.sent[si].rev=true;save()}}
     renderLesson();
   }
   else if(a==="shplay")playRange(seg.start-0.15,seg.end+0.25,+b.dataset.r,false,b.dataset.tag);
+  else if(a==="shloop"){
+    const sentence=L.lesson.sentences[+b.dataset.sentence];
+    playRange(sentence.start-0.12,sentence.end+0.2,0.75,true,b.dataset.tag,800);
+  }
   else if(a==="shok"){if(!p.shadow)p.shadow={};const was=p.shadow.r100;p.shadow[b.dataset.k]=true;if(!was&&p.shadow.r100)bumpToday();save();renderLesson()}
   else if(a==="rstart"){
     stopAudio();const t0=performance.now();
