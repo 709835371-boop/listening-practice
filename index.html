@@ -226,6 +226,10 @@ textarea,.sent-in{width:100%;background:var(--surface-2);border:1px solid var(--
 .shadow-join{color:var(--ink);padding:0 2px}
 .shadow-space{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .shadow-weak{text-decoration:underline dotted;text-underline-offset:4px}
+.shadow-actions{display:flex;flex-wrap:wrap;gap:6px}
+.shadow-result{flex:0 0 100%;font-size:.85rem;line-height:1.5}
+.shadow-result .shadow-actions{margin-top:4px}
+.shadow-result p{margin:2px 0}
 .score{font-weight:700;font-variant-numeric:tabular-nums}
 .btn-sm.ok{background:var(--ok-soft);border-color:transparent;color:var(--ok)}
 .btn.playing{background:var(--surface);border-color:var(--accent);color:var(--accent)}
@@ -1352,6 +1356,154 @@ function logErrors(ref,ops,sidx,scope){
 }
 
 /* audio */
+const SHADOW_RATE=0.75;
+const shadowTakes=new Map();
+let shadowMic=null, shadowPlayback=null;
+function shadowTakeHtml(i){
+  const busy=shadowMic?.i===i?shadowMic.phase:"", take=shadowTakes.get(i);
+  const active=busy==="recording", label=active?"说完了":busy==="request"?"正在打开麦克风…":busy?"正在保存…":take?.url?"再录一次":"录一句";
+  let html='<div class="shadow-actions"><button class="btn-sm'+(active?' primary':'')+'" data-a="shrecord" data-sentence="'+i+'"'+(busy&&!active?' disabled':'')+'>'+label+'</button></div>';
+  if(active)return html+'<p role="status">正在录音，可以开口。说完点「说完了」。</p>';
+  if(busy)return html+'<p role="status">'+label+'</p>';
+  if(!take)return html;
+  if(take.error)html+='<p role="status">'+esc(take.error)+'</p>';
+  if(!take.url)return html;
+  const diff=take.sec===null?null:take.sec-take.ref;
+  const delta=diff===null?"没测到清晰的发声区间，可以回听确认。":
+    "你的发声约 "+take.sec.toFixed(1)+" 秒，0.75 倍原声 "+take.ref.toFixed(1)+" 秒"+
+    (Math.abs(diff)<0.15?"，用时接近。":"，"+(diff>0?"慢":"快")+"约 "+Math.abs(diff).toFixed(1)+" 秒。");
+  return html+'<p role="status">'+delta+'</p><div class="shadow-actions">'+
+    '<button class="btn-sm" data-a="shreference" data-tag="shref'+i+'" data-sentence="'+i+'">听一遍原声</button>'+
+    '<button class="btn-sm" data-a="shlisten" data-sentence="'+i+'">'+(shadowPlayback?.i===i?"停止回听":"听我的录音")+'</button></div>';
+}
+function updateShadowTake(i,focus){
+  const row=document.querySelector('#lsBody [data-shadow-result="'+i+'"]');
+  if(!row)return;
+  row.innerHTML=shadowTakeHtml(i);
+  if(focus)row.querySelector('[data-a="shrecord"]')?.focus({preventScroll:true});
+}
+function stopShadowPlayback(){
+  if(!shadowPlayback)return;
+  const {audio,i}=shadowPlayback;
+  shadowPlayback=null;audio.pause();updateShadowTake(i);
+}
+function releaseShadowMic(take){
+  clearInterval(take.sample);
+  clearTimeout(take.limit);
+  take.stream?.getTracks().forEach(track=>track.stop());
+  if(take.context&&take.context.state!=="closed")take.context.close().catch(()=>{});
+}
+function cancelShadowMic(){
+  if(!shadowMic)return;
+  const take=shadowMic;shadowMic=null;
+  if(take.recorder?.state==="recording")take.recorder.stop();
+  releaseShadowMic(take);
+  updateShadowTake(take.i);
+}
+function stopShadowPractice(){
+  cancelShadowMic();
+  stopShadowPlayback();
+}
+function shadowTakeError(i,message){
+  shadowTakes.set(i,{...shadowTakes.get(i),error:message});
+  updateShadowTake(i,true);
+}
+async function recordShadow(i){
+  if(shadowMic?.i===i){
+    if(shadowMic.phase==="recording")finishShadowTake(shadowMic);
+    return;
+  }
+  stopAudio();
+  if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder!=="function"){
+    shadowTakeError(i,"这个浏览器当前无法录音，可以在 Edge 或 Chrome 中打开练习页再试。");
+    return;
+  }
+  const take={i,phase:"request",first:null,last:0};
+  shadowMic=take;
+  updateShadowTake(i);
+  try{
+    const AudioCtx=window.AudioContext||window.webkitAudioContext;
+    if(AudioCtx){
+      try{take.context=new AudioCtx();take.context.resume().catch(()=>{})}catch{}
+    }
+    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    if(shadowMic!==take){stream.getTracks().forEach(track=>track.stop());return}
+    take.stream=stream;
+    const recorder=new MediaRecorder(stream), chunks=[];
+    take.recorder=recorder;
+    recorder.addEventListener("dataavailable",e=>{if(e.data.size)chunks.push(e.data)});
+    recorder.addEventListener("stop",()=>{
+      if(shadowMic!==take)return;
+      shadowMic=null;
+      releaseShadowMic(take);
+      if(!chunks.length){shadowTakeError(i,"这次没有录到声音，可以再试一次。");return}
+      const old=shadowTakes.get(i);
+      if(old?.url)URL.revokeObjectURL(old.url);
+      const sentence=L.lesson.sentences[i], blob=new Blob(chunks,{type:recorder.mimeType||chunks[0].type});
+      const sec=take.first===null||take.last-take.first<0.18?null:take.last-take.first;
+      shadowTakes.set(i,{url:URL.createObjectURL(blob),sec,ref:(sentence.end-sentence.start)/SHADOW_RATE});
+      updateShadowTake(i,true);
+    });
+    recorder.addEventListener("error",()=>{
+      if(shadowMic!==take)return;
+      cancelShadowMic();
+      shadowTakeError(i,"录音中断了，可以再试一次。");
+    });
+    recorder.start();
+    take.phase="recording";
+    const started=performance.now();
+    if(take.context){
+      try{
+        const analyser=take.context.createAnalyser();
+        take.context.createMediaStreamSource(stream).connect(analyser);
+        const samples=new Float32Array(analyser.fftSize);
+        let firstLoud=null;
+        take.sample=setInterval(()=>{
+          analyser.getFloatTimeDomainData(samples);
+          const rms=Math.sqrt(samples.reduce((sum,value)=>sum+value*value,0)/samples.length);
+          if(rms<0.012){firstLoud=null;return}
+          const now=(performance.now()-started)/1000;
+          if(firstLoud===null){firstLoud=now;return}
+          if(take.first===null)take.first=firstLoud;
+          take.last=now;
+        },40);
+      }catch{}
+    }
+    take.limit=setTimeout(()=>finishShadowTake(take),30000);
+    updateShadowTake(i,true);
+  }catch(error){
+    if(shadowMic!==take)return;
+    cancelShadowMic();
+    const message=error.name==="NotAllowedError"?"浏览器没有麦克风权限。允许此页面使用麦克风后再试。":
+      error.name==="NotFoundError"?"没有找到麦克风。接上麦克风后再试。":"麦克风暂时打不开，可以再试一次。";
+    shadowTakeError(i,message);
+  }
+}
+function finishShadowTake(take){
+  if(shadowMic!==take||take.phase!=="recording")return;
+  take.phase="saving";
+  clearInterval(take.sample);
+  clearTimeout(take.limit);
+  take.recorder.stop();
+  updateShadowTake(take.i);
+}
+function listenShadow(i){
+  const same=shadowPlayback?.i===i;
+  const take=shadowTakes.get(i);
+  stopAudio();
+  if(same||!take?.url)return;
+  const audio=new Audio(take.url), playback={audio,i};
+  shadowPlayback=playback;
+  audio.addEventListener("ended",()=>{if(shadowPlayback===playback)stopShadowPlayback()},{once:true});
+  audio.play().catch(()=>{
+    if(shadowPlayback!==playback)return;
+    stopShadowPlayback();
+    shadowTakeError(i,"这次录音暂时播不出来，可以再录一次。");
+  });
+  updateShadowTake(i);
+}
+document.addEventListener("visibilitychange",()=>{if(document.hidden)stopShadowPractice()});
+window.addEventListener("pagehide",stopShadowPractice);
 function playUI(){
   updateSpotCue();
   const tag=L.range?L.range.tag:null;
@@ -1382,6 +1534,7 @@ function tick(){
 }
 function playRange(a,b,rate,loop,tag,gap){
   if(!L.audio)return;
+  stopShadowPractice();
   if(L.range&&L.range.tag===tag){stopAudio();return}
   stopAll();
   const au=L.audio;L.range={a:Math.max(0,a),b:b,loop:!!loop,tag:tag,gap:gap||0};
@@ -1390,7 +1543,7 @@ function playRange(a,b,rate,loop,tag,gap){
   au.play().then(()=>{cancelAnimationFrame(L.raf);tick()}).catch(()=>{L.range=null;playUI()});
   playUI();
 }
-function stopAudio(){if(L.audio)L.audio.pause();L.range=null;cancelAnimationFrame(L.raf);playUI()}
+function stopAudio(){stopShadowPractice();if(L.audio)L.audio.pause();L.range=null;cancelAnimationFrame(L.raf);playUI()}
 
 /* rendering */
 const refBtn=key=>'<button class="btn-sm" data-a="showref" data-key="'+key+'">'+(L.ref.has(key)?"收起原文":"显示原文")+"</button>";
@@ -1432,11 +1585,11 @@ function shadowText(s){
 function shadowHtml(){
   const sh=segProg().shadow||{}, rk="shadow"+L.seg, seg=curSeg();
   const ref=L.ref.has(rk)
-    ? '<p class="hint shadow-ref">粗体读重一点，‿ 两词连着说，点线词读轻快些。标记供练习，节奏跟原声。</p>'+
+    ? '<p class="hint shadow-ref">粗体读重一点，‿ 两词连着说，点线词读轻快些。</p><p class="hint shadow-ref">先慢速循环听，再录一句，对照原声和自己的用时、停顿。用时是估算，只用来练节奏。录音仅在当前页面回听。</p>'+
       '<div class="ref shadow-ref">'+segSents(seg).map((s,n)=>{
         const i=seg.from+n;
         return '<div class="shadow-line"><p class="shadow-speaker" lang="en">'+shadowText(s)+'</p>'+
-          '<button class="btn-sm" data-a="shloop" data-sentence="'+i+'" data-number="'+(n+1)+'" data-tag="shloop'+i+'">慢速循环</button></div>';
+          '<button class="btn-sm" data-a="shloop" data-sentence="'+i+'" data-number="'+(n+1)+'" data-tag="shloop'+i+'">慢速循环</button><div class="shadow-result" data-shadow-result="'+i+'">'+shadowTakeHtml(i)+'</div></div>';
       }).join("")+"</div>"
     : "";
   return'<p class="hint">原声一边播，你一边跟着说，尽量贴住它的节奏和停顿。从慢到快，三个速度都跟上才算过关。</p>'+
@@ -1790,7 +1943,7 @@ $("#modeLesson").addEventListener("click",e=>{
     const key=b.dataset.key;
     if(L.ref.has(key)){
       L.ref.delete(key);
-      if(L.stage===4&&L.range?.tag.startsWith("shloop"))stopAudio();
+      if(L.stage===4)stopAudio();
     }
     else{L.ref.add(key);if(si>=0){if(!p.sent)p.sent={};if(!p.sent[si])p.sent[si]={tries:0,best:0};if(!p.sent[si].ok)p.sent[si].rev=true;save()}}
     renderLesson();
@@ -1798,7 +1951,13 @@ $("#modeLesson").addEventListener("click",e=>{
   else if(a==="shplay")playRange(seg.start-0.15,seg.end+0.25,+b.dataset.r,false,b.dataset.tag);
   else if(a==="shloop"){
     const sentence=L.lesson.sentences[+b.dataset.sentence];
-    playRange(sentence.start-0.12,sentence.end+0.2,0.75,true,b.dataset.tag,800);
+    playRange(sentence.start-0.12,sentence.end+0.2,SHADOW_RATE,true,b.dataset.tag,800);
+  }
+  else if(a==="shrecord")void recordShadow(+b.dataset.sentence);
+  else if(a==="shlisten")listenShadow(+b.dataset.sentence);
+  else if(a==="shreference"){
+    const sentence=L.lesson.sentences[+b.dataset.sentence];
+    playRange(sentence.start,sentence.end,SHADOW_RATE,false,b.dataset.tag);
   }
   else if(a==="shok"){if(!p.shadow)p.shadow={};const was=p.shadow.r100;p.shadow[b.dataset.k]=true;if(!was&&p.shadow.r100)bumpToday();save();renderLesson()}
   else if(a==="rstart"){
@@ -1850,7 +2009,7 @@ async function initLesson(){
   renderLesson();if(!$("#articleLinks").hidden)renderLinks();if(!$("#reviewBook").hidden)bookPage();if(!$("#reviewScores").hidden)scoresPage();
 }
 
-window.practiceInUse=()=>!!(L.timer||L.range);
+window.practiceInUse=()=>!!(L.timer||L.range||shadowMic||shadowPlayback);
 /* ---------- start ---------- */
 $("#rateRange").value=settings.rate;$("#rateVal").textContent=(+settings.rate).toFixed(2)+" 倍";
 render();loadVoices();
